@@ -12,7 +12,7 @@ git clone https://github.com/axetuz/remnawave-node-lite-go-dockerized
 ```
 2) Create a `secret.key` file with the Node secret from remnawave
 ```shell
-echo “SECRET_KEY” > secret.key
+echo "SECRET_KEY" > secret.key
 ```
 3) Change the port in the docker-compose.yml file if you want to use a different port
 4) Build the container
