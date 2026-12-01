@@ -1,0 +1,239 @@
+# Watches the upstream node repository and, when it changes, builds
+# remnanode-lite (stripped + UPX, amd64 + arm64) with remnago-updater itself,
+# then publishes it to rolling releases that remnago-updater downloads:
+#   build-release  <- latest upstream vX.Y.Z tag
+#   build-main     <- upstream main branch
+# Each release holds the binaries, asn-prefixes.bin, SHA256SUMS and
+# manifest.json (uploaded last; the updater verifies sha256 against it).
+
+name: Build node binary
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Rebuild even if upstream has not changed"
+        type: boolean
+        default: false
+      channels:
+        description: "Channels to check (comma-separated: release,main)"
+        type: string
+        default: "release,main"
+
+permissions:
+  contents: read
+
+# One run at a time; a scheduled run queued behind a build simply re-checks.
+concurrency:
+  group: build-node
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: https://github.com/ike-sh/remnawave-node-lite-go.git
+  UPX_VERSION: "5.3.1"
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    outputs:
+      channels: ${{ steps.check.outputs.channels }}
+    steps:
+      - name: Compare upstream with published builds
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          CHANNELS: ${{ inputs.channels || 'release,main' }}
+          FORCE: ${{ inputs.force || false }}
+        run: |
+          set -euo pipefail
+
+          upstream_commit() {
+            local ch="$1" tag
+            if [ "$ch" = release ]; then
+              tag="$(git ls-remote --tags --refs "$UPSTREAM_REPO" \
+                | awk '{sub("refs/tags/","",$2); print $2}' \
+                | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n1)"
+              [ -n "$tag" ] || return 1
+              # annotated tags: the peeled ^{} line holds the commit
+              git ls-remote --tags "$UPSTREAM_REPO" \
+                | awk -v r="refs/tags/$tag" '$2==r"^{}"{p=$1} $2==r{t=$1} END{print (p!=""?p:t)}'
+            else
+              git ls-remote --heads "$UPSTREAM_REPO" "refs/heads/$ch" | awk 'NR==1{print $1}'
+            fi
+          }
+
+          published_commit() {
+            local dir; dir="$(mktemp -d)"
+            if gh release download "build-$1" -p manifest.json -D "$dir" >/dev/null 2>&1; then
+              jq -r '.commit // empty' "$dir/manifest.json"
+            fi
+          }
+
+          todo=()
+          IFS=',' read -ra list <<< "$CHANNELS"
+          for ch in "${list[@]}"; do
+            ch="$(echo "$ch" | tr -d '[:space:]')"
+            [ -n "$ch" ] || continue
+            current="$(upstream_commit "$ch" || true)"
+            if [ -z "$current" ]; then
+              echo "::warning::$ch: cannot resolve upstream ref"
+              continue
+            fi
+            previous="$(published_commit "$ch")"
+            echo "$ch: upstream=$current published=${previous:-none}"
+            if [ "$current" != "$previous" ] || [ "$FORCE" = "true" ]; then
+              todo+=("$ch")
+            fi
+          done
+
+          json="$(printf '%s\n' "${todo[@]}" | jq -R . | jq -sc 'map(select(length>0))')"
+          echo "channels=$json" >> "$GITHUB_OUTPUT"
+          echo "### To build: \`$json\`" >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    needs: check
+    if: needs.check.outputs.channels != '[]'
+    name: build ${{ matrix.channel }} / ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        channel: ${{ fromJSON(needs.check.outputs.channels) }}
+        arch: [amd64, arm64]
+    # native runners so the binary is verified by actually running it
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+          cache: false
+
+      - name: Install UPX
+        run: |
+          set -euo pipefail
+          name="upx-${UPX_VERSION}-${{ matrix.arch }}_linux"
+          curl -fsSL --retry 3 "https://github.com/upx/upx/releases/download/v${UPX_VERSION}/${name}.tar.xz" \
+            | tar -xJ -C "$RUNNER_TEMP"
+          sudo install -m 0755 "$RUNNER_TEMP/${name}/upx" /usr/local/bin/upx
+          upx --version | head -n1
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: updater
+
+      - name: Build remnago-updater
+        run: cargo build --release --locked --manifest-path updater/Cargo.toml
+
+      - name: Build remnanode-lite
+        env:
+          ENV_FILE: /dev/null
+          BUILD_SOURCE: build
+          NODE_REPO: ${{ env.UPSTREAM_REPO }}
+          UPDATE_CHANNEL: ${{ matrix.channel }}
+          OUTPUT_DIR: ${{ runner.temp }}/out
+          WORK_DIR: ${{ runner.temp }}/work
+          COMPRESS_BINARY: "true"
+          # arch-independent, built once
+          BUILD_ASN_DB: ${{ matrix.arch == 'amd64' }}
+        run: updater/target/release/remnago-updater --update
+
+      - name: Stage artifacts
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp "$RUNNER_TEMP/out/remnanode-lite" "dist/remnanode-lite_linux_${{ matrix.arch }}"
+          cp "$RUNNER_TEMP/out/build.json" "dist/build_${{ matrix.arch }}.json"
+          if [ "${{ matrix.arch }}" = amd64 ]; then cp "$RUNNER_TEMP/out/asn-prefixes.bin" dist/; fi
+          ls -la dist
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.channel }}-${{ matrix.arch }}
+          path: dist/
+          retention-days: 3
+          if-no-files-found: error
+
+  publish:
+    needs: [check, build]
+    name: publish ${{ matrix.channel }}
+    strategy:
+      fail-fast: false
+      matrix:
+        channel: ${{ fromJSON(needs.check.outputs.channels) }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      CHANNEL: ${{ matrix.channel }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: ${{ matrix.channel }}-*
+          merge-multiple: true
+          path: dist
+
+      - name: Compose manifest.json
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          a=build_amd64.json b=build_arm64.json
+          if [ "$(jq -r .commit "$a")" != "$(jq -r .commit "$b")" ]; then
+            echo "::error::amd64 and arm64 were built from different commits (upstream moved mid-build); next run will retry"
+            exit 1
+          fi
+
+          asset() { # file size_raw compressed
+            jq -n --arg file "$1" --arg sha "$(sha256sum "$1" | cut -d' ' -f1)" \
+              --argjson size "$(stat -c%s "$1")" --argjson raw "$2" --argjson c "$3" \
+              '{file:$file, sha256:$sha, size:$size, size_raw:$raw, compressed:$c}'
+          }
+          amd="$(asset remnanode-lite_linux_amd64 "$(jq .size_raw "$a")" "$(jq .compressed "$a")")"
+          arm="$(asset remnanode-lite_linux_arm64 "$(jq .size_raw "$b")" "$(jq .compressed "$b")")"
+          asn=null
+          if [ -s asn-prefixes.bin ]; then asn="$(asset asn-prefixes.bin 0 false)"; fi
+
+          jq -n --arg channel "$CHANNEL" --slurpfile m "$a" \
+            --argjson amd "$amd" --argjson arm "$arm" --argjson asn "$asn" \
+            '$m[0] as $m | {
+              schema: 1, channel: $channel, repo: $m.repo, reference: $m.reference,
+              commit: $m.commit, version: $m.version, contract_version: $m.contract_version,
+              go_version: $m.go_version, built_at: $m.built_at,
+              binaries: {amd64: $amd, arm64: $arm}, asn: $asn
+            }' > manifest.json
+          sha256sum remnanode-lite_linux_* $( [ -s asn-prefixes.bin ] && echo asn-prefixes.bin ) > SHA256SUMS
+          cat manifest.json SHA256SUMS
+
+      - name: Publish release build-${{ matrix.channel }}
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          tag="build-$CHANNEL"
+          ref="$(jq -r .reference manifest.json)"
+          commit="$(jq -r .commit manifest.json)"
+          title="remnanode-lite ${ref} (${commit:0:7})"
+          notes="$(jq -r '"Automatic build of \(.repo) @ \(.reference) (\(.commit)).\n\n| arch | size | from |\n|---|---|---|\n" +
+            ([.binaries | to_entries[] | "| \(.key) | \(.value.size / 1048576 * 10 | floor / 10) MiB | \(.value.size_raw / 1048576 * 10 | floor / 10) MiB |"] | join("\n")) +
+            "\n\nBuilt: \(.built_at), \(.go_version). Used by remnago-updater (BUILD_SOURCE=auto|download)."' manifest.json)"
+
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release edit "$tag" --title "$title" --notes "$notes"
+          else
+            extra=()
+            if [ "$CHANNEL" != release ]; then extra+=(--prerelease); fi
+            gh release create "$tag" --target "$GITHUB_SHA" --title "$title" --notes "$notes" --latest=false "${extra[@]}"
+          fi
+
+          files=(remnanode-lite_linux_amd64 remnanode-lite_linux_arm64 SHA256SUMS)
+          if [ -s asn-prefixes.bin ]; then files+=(asn-prefixes.bin); fi
+          gh release upload "$tag" "${files[@]}" --clobber
+          # manifest last: clients only see the new version once all files are in place
+          gh release upload "$tag" manifest.json --clobber
+          echo "### Published \`$tag\`: $title" >> "$GITHUB_STEP_SUMMARY"

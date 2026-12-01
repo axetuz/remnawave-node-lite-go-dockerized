@@ -4,6 +4,8 @@ services:
     container_name: remnawave-node-lite
     restart: unless-stopped
     network_mode: "host"
+    depends_on:
+      - remnago-updater
     cap_add:
       - NET_ADMIN
     ulimits:
@@ -11,19 +13,37 @@ services:
         soft: 1048576
         hard: 1048576
     environment:
-      - NODE_PORT=3088 # set ur own port
+      - NODE_PORT=${NODE_PORT:-3088}
       - SECRET_KEY_FILE=/etc/remnanode/secret.key
-      - XRAY_BIN=/usr/local/bin/rw-core
-      - GEO_DIR=/usr/local/share/xray
-      - LOG_DIR=/var/log/remnanode
-      - DATA_DIR=/var/lib/remnanode
-      - ASN_DB_PATH=/usr/local/share/asn/asn-prefixes.bin
-      - INTERNAL_SOCKET_PATH=/run/remnanode/internal.sock
     volumes:
       - ./secret.key:/etc/remnanode/secret.key:ro
+      # remnanode-lite + asn-prefixes.bin built by remnago-updater
+      - remnago-bin:/opt/remnago:ro
       - remnanode-data:/var/lib/remnanode
       - remnanode-logs:/var/log/remnanode
       - /run:/run
+      # Hysteria2 TLS certificates (optional, see HY2_CERTS_* in .env).
+      # Unset -> the empty ./certs folder is mounted, nothing changes.
+      - ${HY2_CERTS_PATH:-./certs}:${HY2_CERTS_TARGET:-/etc/remnanode/certs}:ro
+
+  remnago-updater:
+    build:
+      context: ./updater
+      # slim: downloads ready CI builds (~18 MB image)
+      # full: can also build locally (Go toolchain, ~390 MB)
+      target: ${UPDATER_TARGET:-slim}
+    container_name: remnago-updater
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    # Terminal GUI over SSH:
+    #   docker compose exec remnago-updater remnago-updater --GUI
+    volumes:
+      - remnago-bin:/opt/remnago
+    mem_limit: ${UPDATER_MEM_LIMIT:-1g}
+
 volumes:
+  remnago-bin:
   remnanode-data:
   remnanode-logs:
